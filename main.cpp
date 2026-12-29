@@ -21,11 +21,14 @@
 //   Char    : 0000FFE1-0000-1000-8000-00805F9B34FB  (WRITE / WRITE_NR)
 // 广播名  : Traffic Light
 // JSON 协议（App -> ESP32，三灯版完全兼容）：
-//   {"v":3,"ts":...,"lamp":1,"tl_s":5,"tl_status":2,"nav":1,"rec":2}
+//   {"v":3,"ts":...,"lamp":1,"tl_s":5,"tl_status":2,"nav":1,"rec":2,"lanes":"122224","lrec":8}
 //   lamp : 0=灭 1=红 2=黄 3=绿
 //   tl_s : 倒计时秒 (-1 无)
-//   rec  : 推荐箭头位掩码 (bit0=左 bit1=直 bit2=右, 0=无) —— 圆屏用
+//   rec  : 推荐箭头位掩码 (bit0=左 bit1=直 bit2=右, 0=无) —— 圆屏顶部推荐箭头
 //          例: 1=左 2=直 4=右 3=直左 6=直右
+//   lanes: 可选，动态车道方向串，每个字符 0..7 是位掩码，最多 8 条；
+//   lrec : 可选，推荐车道索引位掩码，bit0=第1条...bit7=第8条；1=导航要走的车道，圆屏高亮该车道；
+//          例如 "122224" = 6 条车道（左、直、直、直、直、右）；不传默认 "124"
 //
 // 来电 / 微信提醒（App -> ESP32，独立消息，无 lamp 字段）：
 //   {"alert":"call","on":1,"num":"13800138000"}  来电响铃：全屏电话图标+号码，5秒后自动消失
@@ -147,24 +150,38 @@ static constexpr uint16_t C_NAVY_D  = 0x0008;  // 更深蓝（下/边）
 static constexpr uint16_t C_CYAN    = 0x07EF;  // 青色车道分隔线
 static constexpr uint16_t C_NUMP    = 0xDF20;  // 黄绿倒计时数字
 static constexpr uint16_t C_ARROW_HI= 0xFFE0;  // 推荐箭头 黄色高亮
-static constexpr uint16_t C_ARROW_LO= 0x741F;  // 未推荐箭头 暗灰蓝
+static constexpr uint16_t C_ARROW_LO= 0x2A52;  // 未推荐箭头 暗蓝
+static constexpr uint16_t C_LANE_BLUE   = 0x19B9;  // 蓝色车道条
+static constexpr uint16_t C_LANE_BORDER = 0x4B5F;  // 车道条边框
+static constexpr uint16_t C_LANE_ARROW  = 0xCEBD;  // 车道条内箭头（浅灰白）
+static constexpr uint16_t C_LANE_HI      = 0x06BF;  // 导航推荐车道 高亮底色（亮青）
+static constexpr uint16_t C_LANE_ARROW_HI= 0x0008;  // 高亮车道内箭头（深蓝）
+static constexpr uint16_t C_LANE_ARROW_DIM=0x8410;  // 非推荐车道箭头（暗灰蓝）
 
 // ---------------------------------------------------------------------------
 // 状态与协议
 // ---------------------------------------------------------------------------
 enum Lamp : int8_t { LAMP_OFF = 0, LAMP_RED = 1, LAMP_YELLOW = 2, LAMP_GREEN = 3 };
 
-static constexpr unsigned long DATA_TIMEOUT_MS = 2000;   // 断开或停发 2 秒 -> 无信号温湿度页
+static constexpr unsigned long DATA_TIMEOUT_MS = 3000;   // 断开或停发 3 秒 -> 无信号温湿度页
 static constexpr unsigned long DHT_READ_INTERVAL_MS = 2000;
 // 车道引导独立有效期：比灯态 5 秒长，与 App LANE_STALE_MS 一致。
 // 无红绿灯数据的路段车道依然高亮；App 断开发数据后 15 秒自动熄灭。
-static constexpr unsigned long LANE_HOLD_MS = 15000;
+static constexpr unsigned long LANE_HOLD_MS = 6000;
 // 待机：绿灯常亮（无闪烁/无呼吸，避免 SPI 小屏全屏重绘导致的频闪）
 
 static volatile int8_t  g_lamp    = LAMP_OFF;   // 高德原始灯色
 static volatile int32_t g_seconds = -1;
 static volatile int8_t  g_rec     = 0;          // 推荐箭头掩码（车道引导）
 static volatile int8_t  g_nav     = 0;
+// 动态车道：g_lanes[i] 为第 i 条车道方向位掩码（1左 2直 4右 8掉头 16可变车道），最多 8 条
+static uint8_t g_lanes[8] = {1, 2, 4};
+static volatile uint8_t g_laneCount = 3;
+// 导航推荐车道索引位掩码：bit i = 第 i 条车道是导航要走的车道（由 App 的 recommended[] 生成）
+static volatile uint8_t g_laneRec = 0;
+static volatile unsigned long g_laneCfgMs = 0;
+static volatile uint8_t g_navTopDir = 0;   // 导航顶部方向缓存（无信号/无车道时清空，避免保留上一段导航）
+static volatile uint32_t g_navTopMs = 0;   // 顶部方向缓存时间，超时清除，避免下高架后残留旧箭头
 static volatile unsigned long g_lastUpdateMs = 0;   // 最近一帧红绿灯/导航数据
 static volatile unsigned long g_laneMs     = 0;     // 最近一帧显式携带 rec 的时间
 static volatile bool g_connected  = false;
@@ -267,6 +284,7 @@ static bool g_clockFull = true;                                 // 下次需要�
 static int8_t  g_drawLamp = -1;
 static int32_t g_drawSec  = -12345;
 static int8_t  g_drawRec  = -1;
+static uint32_t g_drawLaneSig = 0xFFFFFFFF;
 static int8_t  g_drawTimeout = -1;
 static int8_t  g_drawBadge = -1;   // 微信角标显示状态缓存（-1=未初始化）
 static int8_t  g_badgeShown = -1;  // 微信角标当前是否画在屏上（-1=从未画过）
@@ -282,14 +300,35 @@ static uint32_t g_otaCrc = 0;
 static unsigned long g_otaRebootAt = 0;
 static BLECharacteristic *g_otaCtrlChar = nullptr;
 
+// OTA 提速：数据先攒进 4KB 缓冲再整块写 Flash，避免每个 BLE 小包都触发一次 Update.write；
+// CRC32 改用查表法，减少 BLE 回调里的计算耗时。
+static uint8_t  g_otaBuf[4096];
+static size_t   g_otaBufLen = 0;
+static uint32_t g_otaCrcTable[256];
+static bool     g_otaCrcTableReady = false;
+
+static void otaCrcInit() {
+  if (g_otaCrcTableReady) return;
+  for (uint32_t i = 0; i < 256; ++i) {
+    uint32_t c = i;
+    for (int k = 0; k < 8; ++k)
+      c = (c & 1U) ? (0xEDB88320UL ^ (c >> 1)) : (c >> 1);
+    g_otaCrcTable[i] = c;
+  }
+  g_otaCrcTableReady = true;
+}
+
 static uint32_t otaCrc32Update(uint32_t crc, const uint8_t *data, size_t len) {
+  otaCrcInit();
   crc = ~crc;
   while (len--) {
-    crc ^= *data++;
-    for (int i = 0; i < 8; ++i)
-      crc = (crc >> 1) ^ (0xEDB88320UL & (uint32_t)(-(int32_t)(crc & 1U)));
+    crc = (crc >> 8) ^ g_otaCrcTable[(crc ^ *data++) & 0xFFU];
   }
   return ~crc;
+}
+
+static void otaResetBuf() {
+  g_otaBufLen = 0;
 }
 
 static void otaNotify(uint8_t type, uint8_t status, uint32_t a = 0, uint32_t b = 0) {
@@ -308,6 +347,7 @@ static void otaNotify(uint8_t type, uint8_t status, uint32_t a = 0, uint32_t b =
 
 static void otaFail(uint8_t code) {
   Update.abort();
+  otaResetBuf();
   g_otaActive = false;
   otaNotify(0x83, code, g_otaRecv, g_otaTotal);
   Serial.printf("[OTA] FAIL code=%u recv=%lu total=%lu\n", code, (unsigned long)g_otaRecv, (unsigned long)g_otaTotal);
@@ -332,6 +372,7 @@ class OtaCtrlCallbacks : public BLECharacteristicCallbacks {
       g_otaRecv = 0;
       g_otaCrc = 0;
       g_otaRebootAt = 0;
+      otaResetBuf();
       if (!Update.begin(total, U_FLASH)) {
         g_otaActive = false;
         otaNotify(0x83, 4, Update.getError(), total);
@@ -345,6 +386,14 @@ class OtaCtrlCallbacks : public BLECharacteristicCallbacks {
       if (!g_otaActive) { otaNotify(0x83, 5, g_otaRecv, g_otaTotal); return; }
       if (g_otaRecv != g_otaTotal) { otaFail(6); return; }
       if (g_otaCrc != g_otaExpectedCrc) { otaFail(7); return; }
+      if (g_otaBufLen > 0) {
+        size_t n = g_otaBufLen;
+        g_otaBufLen = 0;
+        if (Update.write(g_otaBuf, n) != n) {
+          Serial.println("[OTA] final buffer flush failed");
+          otaFail(12); return;
+        }
+      }
       if (!Update.end(true)) {
         Serial.printf("[OTA] Update.end failed err=%u\n", Update.getError());
         otaFail(8); return;
@@ -355,6 +404,7 @@ class OtaCtrlCallbacks : public BLECharacteristicCallbacks {
       g_otaRebootAt = millis() + 1200;
     } else if (cmd == 0x03) {                // ABORT
       Update.abort();
+      otaResetBuf();
       g_otaActive = false;
       g_otaRecv = 0; g_otaTotal = 0;
       otaNotify(0x84, 0, 0, 0);
@@ -375,8 +425,20 @@ class OtaDataCallbacks : public BLECharacteristicCallbacks {
     size_t len = v.size() - 4;
     if (off != g_otaRecv) { otaNotify(0x83, 10, g_otaRecv, off); return; }
     if (g_otaRecv + len > g_otaTotal) { otaFail(11); return; }
-    if (Update.write((uint8_t *)(d + 4), len) != len) { otaFail(12); return; }
-    g_otaCrc = otaCrc32Update(g_otaCrc, d + 4, len);
+    const uint8_t *payload = d + 4;
+    size_t pos = 0;
+    while (pos < len) {
+      size_t space = sizeof(g_otaBuf) - g_otaBufLen;
+      size_t take = (len - pos < space) ? (len - pos) : space;
+      memcpy(g_otaBuf + g_otaBufLen, payload + pos, take);
+      g_otaBufLen += take;
+      pos += take;
+      if (g_otaBufLen == sizeof(g_otaBuf)) {
+        if (Update.write(g_otaBuf, g_otaBufLen) != g_otaBufLen) { otaFail(12); return; }
+        g_otaBufLen = 0;
+      }
+    }
+    g_otaCrc = otaCrc32Update(g_otaCrc, payload, len);
     g_otaRecv += len;
   }
 };
@@ -422,10 +484,17 @@ class ServerCb : public BLEServerCallbacks {
     g_connected = true;
     Serial.println("[BLE] app connected");
   }
+  void onConnect(BLEServer* pServer, esp_ble_gatts_cb_param_t *param) override {
+    // OTA 提速：连接后请求 7.5~15ms 快速连接间隔（Android 侧再配合 HIGH priority）
+    if (param) {
+      pServer->updateConnParams(param->connect.remote_bda, 0x06, 0x0C, 0, 400);
+    }
+  }
   void onDisconnect(BLEServer* pServer) override {
     (void)pServer;
     if (g_otaActive && g_otaRebootAt == 0) {
       Update.abort();
+      otaResetBuf();
       g_otaActive = false;
       g_otaRecv = 0;
       g_otaTotal = 0;
@@ -443,6 +512,34 @@ static ServerCb g_serverCb;
 // ---------------------------------------------------------------------------
 // JSON 解析
 // ---------------------------------------------------------------------------
+// 按车道位置清理不合理的组合方向：
+// 左半边车道只允许左转/直行（去掉右转），右半边车道只允许右转/直行（去掉左转）；
+// 中间车道保持原样。这样只会出现“直行+左转”“直行+右转”，不会出现左车道+右转、右车道+左转。
+static uint8_t sanitizeLaneDir(uint8_t m, int idx, int cnt) {
+  m &= 0x1F;
+  if (cnt <= 1) return m;
+  // 只清理“直行 + 反向转弯”的常规组合（高德编码 2/4/7 等）；
+  // 高德编码 6 是左转+右转的专用特殊车道（mask=5，不含直行），必须保留。
+  if ((m & 0x02) != 0) {
+    int sideCount = cnt / 2;
+    if (idx < sideCount) m &= (uint8_t)~0x04;          // 左半边去掉右转
+    else if (idx >= cnt - sideCount) m &= (uint8_t)~0x01; // 右半边去掉左转
+  }
+  return m;
+}
+
+static void clearLaneState() {
+  g_laneCount = 0;
+  for (int i = 0; i < 8; ++i) g_lanes[i] = 0;
+  g_laneRec = 0;
+  g_rec = 0;
+  g_laneMs = 0;
+  g_laneCfgMs = 0;
+  g_navTopDir = 0;
+  g_navTopMs = 0;
+  g_drawLaneSig = 0xFFFFFFFF;
+}
+
 static void parseLightJson(const char* json) {
 #if ARDUINOJSON_VERSION_MAJOR >= 7
   JsonDocument doc;
@@ -562,14 +659,51 @@ static void parseLightJson(const char* json) {
   // 车道数据独立通道：只有帧里显式带 rec 才更新，避免心跳/提醒等
   // 不带车道字段的消息把已收到的车道引导洗掉（无红绿灯时尤其重要）。
   if (!doc["rec"].isNull()) {
-    g_rec    = (int8_t)(doc["rec"] | 0);
-    g_laneMs = millis();
+    g_rec = (int8_t)(doc["rec"] | 0);
+    // 有推荐方向、或本帧带车道字符串时，才算一次有效的车道引导刷新
+    if (g_rec != 0 || !doc["lanes"].isNull()) g_laneMs = millis();
+  }
+  // 推荐车道索引位掩码：bit i=1 表示第 i 条车道是导航推荐车道，圆屏高亮该格。
+  if (!doc["lrec"].isNull()) {
+    g_laneRec = (uint8_t)(doc["lrec"] | 0);
+  } else if (!doc["lanes"].isNull()) {
+    g_laneRec = 0;   // 只带 lanes 不带 lrec（旧 App）时不高亮
+  }
+  // 动态车道字符串：每格一个 0-9/A-V 字符（5 位掩码 0..31）
+  // bit0 左转, bit1 直行, bit2 右转, bit3 掉头, bit4 可变车道(高德方向码 23 -> G)
+  if (!doc["lanes"].isNull()) {
+    const char* ls = doc["lanes"] | "";
+    uint8_t tmp[8];
+    int cnt = 0;
+    for (const char* p = ls; p && *p && cnt < 8; ++p) {
+      int v = -1;
+      if (*p >= '0' && *p <= '9') v = *p - '0';
+      else if (*p >= 'A' && *p <= 'V') v = *p - 'A' + 10;
+      else if (*p >= 'a' && *p <= 'v') v = *p - 'a' + 10;
+      if (v >= 0 && v <= 31) tmp[cnt++] = (uint8_t)v;
+    }
+    if (cnt > 0) {
+      g_laneCount = (uint8_t)cnt;
+      for (int i = 0; i < cnt; ++i) g_lanes[i] = sanitizeLaneDir(tmp[i], i, cnt);
+      g_laneCfgMs = millis();
+      // 不强制置 0xFFFFFFFF：由 loop 的 laneSignature() 判断真实变化，避免重复帧频闪
+    } else {
+      clearLaneState();             // App 显式发空 lanes → 清掉旧车道
+    }
+  } else if (lamp == 0 && g_rec == 0) {
+    // 蓝牙连着、但没有红绿灯信号，App 也不再下发 lanes/rec：
+    // 立即清掉上一段导航残留的方向与车道，不再永久显示旧箭头。
+    clearLaneState();
+  } else if (g_laneCfgMs != 0 && (unsigned long)(millis() - g_laneCfgMs) > 8000UL) {
+    // 长时间没有新的车道配置（例如卡在旧路口数据），超时清理
+    clearLaneState();
   }
   g_nav     = (doc["nav"] | 0) ? 1 : 0;
+  if (g_nav == 0) g_navTopDir = 0;
   g_lastUpdateMs = millis();
 
-  Serial.printf("[TL] lamp=%d sec=%ld rec=%d nav=%d\n",
-                (int)g_lamp, (long)g_seconds, (int)g_rec, (int)g_nav);
+  Serial.printf("[TL] lamp=%d sec=%ld rec=%d lrec=0x%02X nav=%d\n",
+                (int)g_lamp, (long)g_seconds, (int)g_rec, (unsigned)g_laneRec, (int)g_nav);
 }
 
 // ---------------------------------------------------------------------------
@@ -638,8 +772,7 @@ static void glowCircleBig(int cx, int cy, int r, uint16_t glowColor, uint16_t co
 //   左/右转忠实原图：实心 L 形转弯（竖杆向上 + 圆弧拐向左/右 + 饱满三角头）
 //   dir: 0=左转 1=直行 2=右转；hi=推荐(黄色高亮) / 非推荐(暗灰蓝)
 // ---------------------------------------------------------------------------
-static void drawTurnArrow(int ax, int ay, bool left, uint16_t col) {
-  const float sz = 44;
+static void drawTurnArrowSz(int ax, int ay, bool left, uint16_t col, float sz) {
   float sgn = left ? 1.0f : -1.0f;
   int   r  = (int)(sz * 0.095f); if (r < 2) r = 2;  // 杆半径（粗杆，对齐原图）
   float R  = sz * 0.26f;              // 圆弧中心半径
@@ -672,20 +805,25 @@ static void drawTurnArrow(int ax, int ay, bool left, uint16_t col) {
                    (int)neckX, (int)(hy + hh), col);
 }
 
-static void drawArrowVec(int cx, int cy, int dir, bool hi) {
-  uint16_t col = hi ? C_ARROW_HI : C_ARROW_LO;
+static void drawDirArrow(int cx, int cy, int dir, uint16_t col, int sz) {
   if (dir == 1) {                    // 直行：细长杆 + 修长三角头
-    const int sz = 40;
     int sw = sz / 8;                 // 半杆宽
+    if (sw < 1) sw = 1;
     int hw = sz * 3 / 8;             // 半头宽
     int hh = sz * 3 / 10;            // 头高
     int top = cy - sz / 2;
     int hb = top + hh;               // 头底 = 杆顶
     tft.fillTriangle(cx, top, cx - hw, hb, cx + hw, hb, col);   // 三角头
-    tft.fillRect(cx - sw, hb, 2 * sw, cy + sz / 2 - hb, col);   // 细杆
+    tft.fillRect(cx - sw, hb, 2 * sw + 1, cy + sz / 2 - hb, col);   // 细杆
   } else {                           // 左转 / 右转：圆弧平滑转弯
-    drawTurnArrow(cx, cy, dir == 0, col);
+    drawTurnArrowSz(cx, cy, dir == 0, col, (float)sz * 1.08f);
   }
+}
+
+// 兼容旧调用（32x32 小箭头）
+static void drawArrowVec(int cx, int cy, int dir, bool hi) {
+  uint16_t col = hi ? C_ARROW_HI : C_ARROW_LO;
+  drawDirArrow(cx, cy, dir, col, 40);
 }
 
 // 深蓝渐变背景：纵向逐行填充（上浅下深）
@@ -955,7 +1093,8 @@ static void updateClockScreen() {
 // 倒计时局部刷新：先用与整屏一致的渐变擦掉旧数字，再画新数字。
 // 只动这一小块，避免每秒因 sec 变化触发整屏重绘造成 SPI 频闪。
 static void drawCountdown(int32_t sec, int8_t showLamp, bool timedOut) {
-  const int x0 = 84, x1 = 156, y0 = 188, y1 = 239;
+  // 清屏范围要覆盖 3 位倒计时（比如 100+ 秒）的整段宽度，避免缩成 2 位后残留一条竖线
+  const int x0 = 54, x1 = 186, y0 = 188, y1 = 239;
   clearBgRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
   tft.setTextDatum(lgfx::textdatum_t::middle_center);
   tft.setFont(&lgfx::fonts::FreeSansBold24pt7b);
@@ -1073,80 +1212,516 @@ static void renderWechatCallScreen(unsigned long nowMs) {
   // 去掉顶部英文标题，避免显示不全
 }
 
-// ---------------------------------------------------------------------------
-// 整屏重绘：单个大圆灯 + 青色三车道 + 实心箭头 + 跟随灯色的倒计时
-// ---------------------------------------------------------------------------
-static void drawBigLamp(int8_t showLamp, bool timedOut) {
-  // 顶部：单个大圆灯（只显示当前灯色，更大更醒目）
-  // 待机：绿灯常亮（满亮绿 + 绿光晕），不闪不呼吸；在线时按当前灯色。
-  uint16_t lampCol = timedOut ? C_GREEN : lampColor(showLamp);
-  glowCircleBig(120, 56, 32, lampCol, lampCol);  // 光晕+灯芯同色，无高光无描边
-}
-
-static void drawLaneLines() {
-  // 车道分隔区：上青线 + 下白线 + 两条青色斜线
-  const int yTop = 104, yBot = 172;
-  tft.drawFastHLine(26, yTop, 188, C_CYAN);
-  tft.drawFastHLine(26, yBot, 188, C_WHITE);
-  tft.drawLine(94, yTop, 66, yBot, C_CYAN);
-  tft.drawLine(146, yTop, 174, yBot, C_CYAN);
-}
-
-static void drawLaneArrows(int8_t rec) {
-  // 三个矢量箭头（推荐=黄色高亮，其余=暗灰蓝）
-  const int cxs[3] = { 52, 120, 188 };  // 左/右箭头外移，三车道分布更均匀
-  const int bits[3] = { 0x01, 0x02, 0x04 };  // 左,直,右
-  for (int i = 0; i < 3; ++i) {
-    drawArrowVec(cxs[i], 140, i, (rec & bits[i]) != 0);
+// 横向箭头：整条水平杆 + 实心三角头，专门用于圆屏顶部左/右方向，
+// 避免原来的转弯箭头在圆屏上沿被裁切看不全。
+static void drawHorizArrow(int cx, int cy, bool left, uint16_t col, int sz) {
+  int halfLen = sz / 2;
+  int headLen = (int)(sz * 0.40f);
+  if (headLen < 7) headLen = 7;
+  int headHalf = (int)(sz * 0.32f);
+  if (headHalf < 4) headHalf = 4;
+  int sw = sz / 10;
+  if (sw < 2) sw = 2;
+  int tipX  = left ? (cx - halfLen) : (cx + halfLen);
+  int baseX = left ? (tipX + headLen) : (tipX - headLen);
+  int tailX = left ? (cx + halfLen) : (cx - halfLen);
+  tft.fillTriangle(tipX, cy, baseX, cy - headHalf, baseX, cy + headHalf, col);
+  if (left) {
+    tft.fillRect(baseX, cy - sw, tailX - baseX + 1, 2 * sw + 1, col);
+  } else {
+    tft.fillRect(tailX, cy - sw, baseX - tailX + 1, 2 * sw + 1, col);
   }
+}
+
+// 顶部只允许出现单方向箭头：0=左转 1=直行 2=右转。
+// 组合车道（直+左/直+右）和掉头只在下方车道格子里提醒，不在顶部出现。
+static void drawTopDirItem(int type, int cx, int cy, uint16_t col, int sz) {
+  if (type == 0)      drawHorizArrow(cx, cy, true,  col, sz);
+  else if (type == 1) drawDirArrow(cx, cy, 1, col, sz);
+  else                drawHorizArrow(cx, cy, false, col, sz);
+}
+
+// 顶部方向排布：只有左/直/右，1~3 个方向自动居中、缩放，保证落在圆屏内。
+static void drawTopItems(uint8_t dirs, uint16_t active, bool navSingleBig) {
+  dirs &= 0x07;
+  int types[3];
+  int n = 0;
+  if (dirs & 0x01) types[n++] = 0;
+  if (dirs & 0x02) types[n++] = 1;
+  if (dirs & 0x04) types[n++] = 2;
+  if (n <= 0) return;
+
+  int xs[3];
+  int szs[3];
+  int y = 56;
+  if (n == 1) {
+    xs[0] = 120;
+    if (navSingleBig) {
+      y = (types[0] == 1) ? 52 : 54;
+      szs[0] = (types[0] == 1) ? 70 : 80;
+    } else {
+      y = 55;
+      szs[0] = (types[0] == 1) ? 62 : 66;
+    }
+  } else if (n == 2) {
+    xs[0] = 84; xs[1] = 156;
+    y = 55;
+    for (int i = 0; i < 2; ++i)
+      szs[i] = (types[i] == 1) ? 60 : 58;
+  } else {
+    xs[0] = 64; xs[1] = 120; xs[2] = 176;
+    y = 56;
+    for (int i = 0; i < 3; ++i)
+      szs[i] = (types[i] == 1) ? 50 : 42;
+  }
+  for (int i = 0; i < n; ++i) {
+    drawTopDirItem(types[i], xs[i], y, active, szs[i]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 顶部红绿灯方向指示：只显示左转/直行/右转三个单方向箭头。
+//   导航状态（nav=1 且 rec 有效）→ 只把对应方向居中放大；
+//   巡航状态（nav=0 或没有推荐方向）→ 显示车道数据中能读到的左/直/右。
+//   组合车道、掉头、可变车道只在车道条位置绘制，不在顶部出现。
+// ---------------------------------------------------------------------------
+static void drawTopArrows(int8_t showLamp, int8_t rec, bool timedOut) {
+  uint16_t active = timedOut ? C_GREEN : lampColor(showLamp);
+  if (active == C_GRAY || active == C_GRAY_D) active = C_GREEN;
+
+  // 导航状态顶部必须始终只有一个方向箭头。
+  // 车道数据有 15 秒有效期，等红灯停车时高德可能停止刷新车道，rec 会短暂变成 0；
+  // 这里缓存导航中最后一次读到的方向，避免红灯时退回“三箭头全亮”的巡航画面。
+  if (g_nav == 0) g_navTopDir = 0;
+  if (g_nav != 0) {
+    int m = (int)rec & 0x0F;
+    uint8_t topDir = 0;
+    if (m & 0x02)      topDir = 0x02;  // 直行优先（组合车道取主方向）
+    else if (m & 0x01) topDir = 0x01;  // 左转
+    else if (m & 0x04) topDir = 0x04;  // 右转
+    else if (m & 0x08) topDir = 0x01;  // 仅掉头：顶部不画掉头，用左转方向提示
+    if (topDir != 0) { g_navTopDir = topDir; g_navTopMs = millis(); }
+    else if (g_navTopDir != 0 && g_navTopMs != 0 &&
+             (unsigned long)(millis() - g_navTopMs) > 3000UL) {
+      g_navTopDir = 0;   // rec 长时间为 0：清掉旧方向，避免下高架后还显示上一个路口箭头
+    }
+    // 没有有效方向时不猜默认直行（避免左转场景误显示直行）；
+    // 顶部改为显示当前灯色的圆灯，等真实 rec 到达后再切回方向箭头。
+    if (g_navTopDir != 0) drawTopItems(g_navTopDir, active, true);
+    else glowCircle(120, 56, 28, active);
+    return;
+  }
+
+  // 巡航/无导航：从车道数据里汇总能读到的左/直/右
+  uint8_t dirs = 0;
+  int n = (int)g_laneCount;
+  if (n < 1) n = 1;
+  if (n > 8) n = 8;
+  for (int i = 0; i < n; ++i) {
+    dirs |= (uint8_t)(g_lanes[i] & 0x07);
+  }
+  if (dirs == 0) {
+    // 巡航但没有任何方向数据：同样显示圆灯，不再硬画三个方向箭头
+    glowCircle(120, 56, 28, active);
+    return;
+  }
+  drawTopItems(dirs, active, false);
+}
+
+// 可变车道（高德方向码 23）：虚线内框 + 左右双向箭头，表示该车道导向可切换。
+static void drawVariableLane(int cx, int cy, uint16_t col, int cellW, int cellH) {
+  // 内缩的虚线框
+  int m = 5;
+  int x0 = cx - cellW / 2 + m;
+  int x1 = cx + cellW / 2 - m;
+  int y0 = cy - cellH / 2 + m;
+  int y1 = cy + cellH / 2 - m;
+  if (x1 - x0 >= 6 && y1 - y0 >= 6) {
+    int dash = 4, gap = 3;
+    for (int x = x0; x <= x1; x += dash + gap) {
+      int len = (x + dash <= x1) ? dash : (x1 - x + 1);
+      tft.drawFastHLine(x, y0, len, col);
+      tft.drawFastHLine(x, y1, len, col);
+    }
+    for (int y = y0; y <= y1; y += dash + gap) {
+      int len = (y + dash <= y1) ? dash : (y1 - y + 1);
+      tft.drawFastVLine(x0, y, len, col);
+      tft.drawFastVLine(x1, y, len, col);
+    }
+  }
+  // 左右双向箭头 ↔
+  int len = cellW - 18;
+  if (len > 38) len = 38;
+  if (len < 14) len = 14;
+  int xL = cx - len / 2;
+  int xR = cx + len / 2;
+  int half = (len / 5);
+  if (half < 3) half = 3;
+  if (half > 7) half = 7;
+  int barR = 2;
+  tft.fillRect(xL + half - 1, cy - barR, (xR - xL) - 2 * half + 3, 2 * barR + 1, col);
+  tft.fillTriangle(xL, cy, xL + half, cy - half, xL + half, cy + half, col);
+  tft.fillTriangle(xR, cy, xR - half, cy - half, xR - half, cy + half, col);
+}
+
+// 左转 + 掉头 组合箭头：一根共用主杆，上部向左分叉出左转箭头，
+// 中下部从同一主杆向右起弧绕成 U 形掉头分支并向下收箭头，整体连通。
+static void drawLeftUturnArrow(int cx, int cy, uint16_t col, int sz) {
+  int r = (int)(sz * 0.085f);
+  if (r < 2) r = 2;
+  float sf = (float)sz;
+  float xT    = (float)cx + 0.22f * sf;   // 共用主杆 x
+  // 左转分支上移、掉头半圆下移，两段线之间留出明显间隔，避免糊成一团
+  float yL    = (float)cy - 0.40f * sf;   // 左转分支横杆高度（更靠上）
+  float yBot  = (float)cy + 0.42f * sf;   // 主杆底端
+  float ccx   = (float)cx - 0.01f * sf;   // 掉头半圆圆心的 x
+  float ccy   = (float)cy + 0.16f * sf;   // 掉头半圆圆心的 y（下移）
+  float R     = 0.22f * sf;               // 掉头半圆半径
+  float xL    = ccx - R;                  // 掉头左侧下行杆 x
+  float yBase = (float)cy + 0.36f * sf;   // 掉头向下箭头根部 y（下移）
+  // 1) 掉头分支：从主杆向右起弧、绕半圈到左侧后垂直向下
+  for (float a = 0.0f; a <= 180.0f; a += 4.0f) {
+    float rad = a * 0.017453292f;
+    int px = (int)(ccx + R * cosf(rad));
+    int py = (int)(ccy - R * sinf(rad));
+    tft.fillCircle(px, py, r, col);
+  }
+  tft.fillRect((int)(xL - r), (int)ccy, 2 * r + 1, (int)(yBase - ccy) + r, col);
+  tft.fillCircle((int)xL, (int)yBase, r, col);
+  int uhh = (int)(sf * 0.14f);
+  if (uhh < 3) uhh = 3;
+  tft.fillTriangle((int)xL, (int)(yBase + 0.16f * sf),
+                   (int)xL - uhh, (int)yBase,
+                   (int)xL + uhh, (int)yBase, col);
+  // 2) 共用主杆（盖住掉头分支根部，变成同一根主干分出来的分叉）
+  tft.fillRect((int)(xT - r), (int)yL, 2 * r + 1, (int)(yBot - yL), col);
+  tft.fillCircle((int)xT, (int)yBot, r, col);
+  // 3) 左转分支：从主杆顶端平滑接出水平杆 + 左向箭头
+  tft.fillCircle((int)xT, (int)yL, r, col);
+  float neckX = (float)cx - 0.20f * sf;
+  tft.fillRect((int)neckX, (int)(yL - r), (int)(xT - neckX) + 1, 2 * r + 1, col);
+  int lhh = (int)(sf * 0.14f);
+  if (lhh < 3) lhh = 3;
+  tft.fillTriangle((int)((float)cx - 0.44f * sf), (int)yL,
+                   (int)neckX, (int)yL - lhh,
+                   (int)neckX, (int)yL + lhh, col);
+}
+
+// 单个掉头箭头（主杆向上后绕 U 形半圈向下收箭头）
+static void drawUturnArrow(int cx, int cy, uint16_t col, int sz) {
+  int r = (int)(sz * 0.085f);
+  if (r < 2) r = 2;
+  float sf = (float)sz;
+  float xT    = (float)cx + 0.12f * sf;
+  float yBot  = (float)cy + 0.42f * sf;
+  float ccx   = (float)cx - 0.11f * sf;
+  float ccy   = (float)cy + 0.10f * sf;
+  float R     = 0.23f * sf;
+  float xL    = ccx - R;
+  float yBase = (float)cy + 0.30f * sf;
+  tft.fillRect((int)(xT - r), (int)ccy, 2 * r + 1, (int)(yBot - ccy), col);
+  tft.fillCircle((int)xT, (int)yBot, r, col);
+  for (float a = 0.0f; a <= 180.0f; a += 4.0f) {
+    float rad = a * 0.017453292f;
+    tft.fillCircle((int)(ccx + R * cosf(rad)), (int)(ccy - R * sinf(rad)), r, col);
+  }
+  tft.fillRect((int)(xL - r), (int)ccy, 2 * r + 1, (int)(yBase - ccy) + r, col);
+  int uhh = (int)(sf * 0.14f);
+  if (uhh < 3) uhh = 3;
+  tft.fillTriangle((int)xL, (int)(yBase + 0.16f * sf),
+                   (int)xL - uhh, (int)yBase,
+                   (int)xL + uhh, (int)yBase, col);
+}
+
+// 高德编码 6：同一车道同时允许左转和右转（无直行）。
+// 一根竖直主杆在中部向左右分叉，两端各带一个箭头，不画向上的直行箭头。
+static void drawLeftRightForkArrow(int cx, int cy, uint16_t col, int sz) {
+  int r = (int)(sz * 0.085f);
+  if (r < 2) r = 2;
+  int yH = cy + (int)(sz * 0.02f);                 // 分叉水平段高度
+  int yBot = cy + (int)(sz * 0.42f);
+  // 左右分叉弧线 + 水平段 + 箭头
+  for (int side = -1; side <= 1; side += 2) {
+    float p0x = (float)cx;
+    float p0y = (float)(cy + 0.20f * (float)sz);
+    float p1x = (float)cx;
+    float p1y = (float)yH;
+    float p2x = (float)cx + side * 0.26f * (float)sz;
+    float p2y = (float)yH;
+    for (int i = 0; i <= 20; ++i) {
+      float t = (float)i / 20.0f;
+      float u = 1.0f - t;
+      float x = u * u * p0x + 2.0f * u * t * p1x + t * t * p2x;
+      float y = u * u * p0y + 2.0f * u * t * p1y + t * t * p2y;
+      tft.fillCircle((int)x, (int)y, r, col);
+    }
+    int xa = (int)p2x;
+    int xb = cx + (int)(side * 0.30f * (float)sz);
+    int xl = (xa < xb) ? xa : xb;
+    int xr = (xa < xb) ? xb : xa;
+    tft.fillRect(xl, yH - r, xr - xl + 1, 2 * r + 1, col);
+    int tipX  = cx + (int)(side * 0.50f * (float)sz);
+    int baseX = cx + (int)(side * 0.30f * (float)sz);
+    int hh = (int)(sz * 0.15f);
+    if (hh < 4) hh = 4;
+    tft.fillTriangle(tipX, yH, baseX, yH - hh, baseX, yH + hh, col);
+  }
+  // 竖直主杆：从分叉点一直连到底部
+  tft.fillRect(cx - r, yH, 2 * r + 1, yBot - yH + 1, col);
+  tft.fillCircle(cx, yBot, r, col);
+  tft.fillCircle(cx, yH, r + 1, col);              // 补圆分叉根部
+}
+
+// 组合车道箭头（直行+左转 / 直行+右转 / 三向合一）：
+// 一根主直行杆 + 从主杆中部弧形分出的左右支箭头，整体是一个连通箭头。
+static void drawComboArrow(int cx, int cy, int mask, uint16_t col, int sz) {
+  int r = (int)(sz * 0.085f);
+  if (r < 2) r = 2;
+  int yH = cy + (int)(sz * 0.15f);              // 分支水平段高度（下移，靠近主杆中下部）
+  // 先画左右分支（后画的直行主杆会自然盖住分叉根部，形成一根主干分叉）
+  for (int side = -1; side <= 1; side += 2) {
+    int bit = (side < 0) ? 0x01 : 0x04;
+    if ((mask & bit) == 0) continue;
+    // 二次贝塞尔曲线：从主杆偏下位置平滑向上、向外弯到水平分支
+    float p0x = (float)cx;
+    float p0y = (float)cy + 0.36f * (float)sz;
+    float p1x = (float)cx;
+    float p1y = (float)yH;
+    float p2x = (float)cx + side * 0.25f * (float)sz;
+    float p2y = (float)yH;
+    for (int i = 0; i <= 20; ++i) {
+      float t = (float)i / 20.0f;
+      float u = 1.0f - t;
+      float x = u * u * p0x + 2.0f * u * t * p1x + t * t * p2x;
+      float y = u * u * p0y + 2.0f * u * t * p1y + t * t * p2y;
+      tft.fillCircle((int)x, (int)y, r, col);
+    }
+    // 水平段连接到支箭头根部
+    int xa = (int)p2x;
+    int xb = cx + (int)(side * 0.30f * (float)sz);
+    int xl = (xa < xb) ? xa : xb;
+    int xr = (xa < xb) ? xb : xa;
+    tft.fillRect(xl, yH - r, xr - xl + 1, 2 * r + 1, col);
+    // 支箭头三角头（指向左/右）
+    int tipX  = cx + (int)(side * 0.50f * (float)sz);
+    int baseX = cx + (int)(side * 0.30f * (float)sz);
+    int hh = (int)(sz * 0.14f);
+    if (hh < 3) hh = 3;
+    tft.fillTriangle(tipX, yH, baseX, yH - hh, baseX, yH + hh, col);
+  }
+  // 直行主杆 + 直行箭头头（盖在分支根部上方）
+  drawDirArrow(cx, cy, 1, col, sz);
+}
+
+static void drawLaneMask(int cx, int cy, int mask, int cellW, int cellH, uint16_t arrowCol) {
+  if (mask & 16) {
+    drawVariableLane(cx, cy, arrowCol, cellW, cellH);
+    return;
+  }
+  if (mask == 0) return;   // 清理后没有任何有效方向就留空，不伪造直行
+  int count = ((mask & 1) ? 1 : 0) + ((mask & 2) ? 1 : 0) + ((mask & 4) ? 1 : 0) + ((mask & 8) ? 1 : 0);
+  if (count < 1) return;
+  // 左转+掉头（mask=9）：一根共用主杆，上部左转分支 + 中下部 U 形掉头分支
+  if (mask == 9) {
+    int size = cellH - 6;
+    if (size > cellW - 4) size = cellW - 4;
+    if (size < 10) size = 10;
+    drawLeftUturnArrow(cx, cy, arrowCol, size);
+    return;
+  }
+  // 高德编码 6：左转+右转（mask=5）
+  if (mask == 5) {
+    int size = cellH - 6;
+    if (size > cellW - 4) size = cellW - 4;
+    if (size < 10) size = 10;
+    drawLeftRightForkArrow(cx, cy, arrowCol, size);
+    return;
+  }
+  // 组合了直行与转弯（3=左+直, 6=直+右, 7=三向）：画成一根主干分叉的整体箭头
+  if ((mask & 2) && (mask & 5) && !(mask & 8)) {
+    int size = cellH - 6;
+    if (size > cellW - 2) size = cellW - 2;
+    if (size < 10) size = 10;
+    drawComboArrow(cx, cy, mask, arrowCol, size);
+    return;
+  }
+  int size = cellH - 6;
+  int gap = 0;
+  if (count == 1) {
+    if (size > cellW - 4) size = cellW - 4;
+  } else {
+    // 组合方向（如 直行+左转 / 直行+右转）：按格宽平均分成多个槽位并排画，
+    // 槽间距 = 格宽/方向数，箭头按槽宽缩放，避免两箭头重叠。
+    int spread = cellW - 8;
+    int slotW = spread / count;
+    if (slotW < 6) slotW = 6;
+    int maxBySlot = (int)((float)slotW / 1.08f) - 1;
+    if (maxBySlot < 8) maxBySlot = 8;
+    if (size > maxBySlot) size = maxBySlot;
+    gap = slotW;
+  }
+  if (size < 8) size = 8;
+  int startX = cx - gap * (count - 1) / 2;
+  int idx = 0;
+  if (mask & 1) drawDirArrow(startX + gap * idx++, cy, 0, arrowCol, size);
+  if (mask & 2) drawDirArrow(startX + gap * idx++, cy, 1, arrowCol, size);
+  if (mask & 4) drawDirArrow(startX + gap * idx++, cy, 2, arrowCol, size);
+  if (mask & 8) drawUturnArrow(startX + gap * idx, cy, arrowCol, size);
+}
+
+// 计算当前有效的推荐车道高亮掩码：车道引导过期后自动取消高亮，只保留普通车道条。
+static uint8_t laneHighlightMask() {
+  if (!g_connected || g_laneMs == 0) return 0;
+  if ((unsigned long)(millis() - g_laneMs) > LANE_HOLD_MS) return 0;
+  int n = (int)g_laneCount;
+  if (n < 1) return 0;
+  if (n > 8) n = 8;
+  uint8_t valid = (n >= 8) ? 0xFF : (uint8_t)((1u << n) - 1u);
+
+  uint8_t rec = (uint8_t)(g_rec & 0x0F);
+  uint8_t target = 0;
+  // 转向优先：左转只挑含左转的车道（含直行+左转），绝不挑直行+右转；
+  // 右转只挑含右转的车道；只有纯直行时才挑所有含直行的车道。
+  if (g_nav && rec != 0) {
+    if (rec & 0x01) target = 0x01;
+    else if (rec & 0x04) target = 0x04;
+    else if (rec & 0x08) target = 0x08;
+    else if (rec & 0x02) target = 0x02;
+  }
+  uint8_t hi = (uint8_t)(g_laneRec & valid);
+  if (target != 0) {
+    uint8_t m = 0;
+    for (int i = 0; i < n; ++i) {
+      if ((g_lanes[i] & target) != 0) m |= (uint8_t)(1u << i);
+    }
+    // 极少数情况下没有完全匹配道：括号方向退一级（如直左无左车道 → 直行）
+    if (m == 0 && (rec & 0x02) && target != 0x02) {
+      for (int i = 0; i < n; ++i) {
+        if ((g_lanes[i] & 0x02) != 0) m |= (uint8_t)(1u << i);
+      }
+    }
+    if (m != 0) return (uint8_t)(m & valid);
+    return (uint8_t)(hi & valid);   // 兜底：数据不匹配时保留原始 lrec，避免一个都不亮
+  }
+  if (hi != 0) return (uint8_t)(hi & valid);
+  // 旧 App 不带 lrec：按导航目标方向从 lanes 自行推导高亮
+  if (rec != 0) {
+    uint8_t m = 0;
+    for (int i = 0; i < n; ++i) {
+      if ((g_lanes[i] & rec) != 0) m |= (uint8_t)(1u << i);
+    }
+    return (uint8_t)(m & valid);
+  }
+  return 0;
+}
+
+static void drawLaneBand() {
+  const int x0 = 8, x1 = 232, y0 = 94, y1 = 162;
+  const int w = x1 - x0, h = y1 - y0;
+  tft.fillRoundRect(x0, y0, w, h, 6, C_LANE_BLUE);
+  tft.drawRoundRect(x0, y0, w, h, 6, C_LANE_BORDER);
+  if (g_laneCount == 0) return;   // 没有有效车道数据：整条车道带留空
+  int n = (int)g_laneCount;
+  if (n > 8) n = 8;
+  uint8_t hiMask = laneHighlightMask();
+  bool hasHi = (hiMask != 0);
+
+  // 按方向数量分配宽度：单方向车道 10，双方向组合车道 16，三方向 22，
+  // 组合车道更宽，避免“两个箭头挤在一个小格子里”。
+  int wt[8];
+  int totalWt = 0;
+  for (int i = 0; i < n; ++i) {
+    uint8_t m = (uint8_t)(g_lanes[i] & 0x1F);
+    int dirs = ((m & 1) ? 1 : 0) + ((m & 2) ? 1 : 0) +
+               ((m & 4) ? 1 : 0) + ((m & 8) ? 1 : 0);
+    if (m & 16) dirs = 1;
+    if (dirs < 1) dirs = 1;
+    if (dirs > 3) dirs = 3;
+    wt[i] = 10 + (dirs - 1) * 6;
+    totalWt += wt[i];
+  }
+  int curX = x0;
+  for (int i = 0; i < n; ++i) {
+    int cellW = (i == n - 1) ? (x1 - curX) : (w * wt[i] / totalWt);
+    if (cellW < 12) cellW = 12;
+    int left = curX;
+    curX += cellW;
+    if (i > 0) tft.drawFastVLine(left, y0 + 5, h - 10, hasHi ? C_LANE_BORDER : C_WHITE);
+    if (curX > x1) curX = x1;
+    int cx = left + cellW / 2;
+    bool isRecommended = ((hiMask >> i) & 1) != 0;
+    int margin = (cellW >= 24) ? 2 : 1;
+    if (isRecommended) {
+      // 导航要走的车道：亮青色高亮格 + 白色描边
+      tft.fillRoundRect(left + margin, y0 + 2, cellW - 2 * margin, h - 4, 4, C_LANE_HI);
+      tft.drawRoundRect(left + margin, y0 + 2, cellW - 2 * margin, h - 4, 4, C_WHITE);
+    }
+    // 有高亮时，非推荐车道箭头压暗；没有高亮数据时保持原来的浅灰白箭头
+    uint16_t arrowCol = hasHi ? (isRecommended ? C_LANE_ARROW_HI : C_LANE_ARROW_DIM)
+                              : C_LANE_ARROW;
+    drawLaneMask(cx, (y0 + y1) / 2, (int)(g_lanes[i] & 0x1F), cellW, h, arrowCol);
+  }
+}
+
+static uint32_t laneSignature() {
+  uint32_t sig = 2166136261u;
+  sig = (sig ^ (uint32_t)(g_nav ? 0xA5u : 0x00u)) * 16777619u;
+  sig = (sig ^ (uint32_t)g_navTopDir) * 16777619u;
+  sig = (sig ^ (uint32_t)g_laneCount) * 16777619u;
+  sig = (sig ^ (uint32_t)laneHighlightMask()) * 16777619u;
+  int n = g_laneCount; if (n > 8) n = 8;
+  for (int i = 0; i < n; ++i) {
+    sig = (sig ^ (uint32_t)(g_lanes[i] & 0x1F)) * 16777619u;
+  }
+  return sig;
 }
 
 // 整屏重绘：只在进入红绿灯页 / 全屏提醒结束等必要时调用
 static void renderScreen(int8_t showLamp, int32_t sec, int8_t rec, bool timedOut, bool showWxBadge = false) {
   drawGradientBg();
-  drawBigLamp(showLamp, timedOut);
-  drawLaneLines();
-  drawLaneArrows(rec);
+  drawTopArrows(showLamp, rec, timedOut);
+  drawLaneBand();
   // 底部倒计时（颜色跟随灯色；无信号 sec=-1 显示 --）
   drawCountdown(sec, showLamp, timedOut);
   // 微信普通消息角标（右侧小图标+红色1）
   if (showWxBadge) drawWxBadge(true);
-  Serial.printf("[DRAW] lamp=%d sec=%ld rec=%d timeout=%d\n",
-                (int)showLamp, (long)sec, (int)rec, timedOut ? 1 : 0);
+  g_drawLaneSig = laneSignature();
+  Serial.printf("[DRAW] lamp=%d sec=%ld rec=%d lanes=%u hi=0x%02X timeout=%d\n",
+                (int)showLamp, (long)sec, (int)rec, (unsigned)g_laneCount,
+                (unsigned)laneHighlightMask(), timedOut ? 1 : 0);
 }
 
 // 红绿灯页面局部刷新：灯色/车道/倒计时/角标分别只刷新变化的那块，不再整屏重画
 static void updateTrafficScreenPartial(int8_t oldLamp, int32_t oldSec, int8_t oldRec,
                                        int8_t newLamp, int32_t newSec, int8_t newRec,
-                                       bool timedOut, bool badgeOn, bool badgeWasShown) {
+                                       bool laneChg, bool timedOut, bool badgeOn, bool badgeWasShown) {
   bool lampChg = (newLamp != oldLamp);
   bool recChg  = (newRec != oldRec);
   bool badgeChg = (badgeOn != badgeWasShown);
-  if (lampChg) {
-    // 灯芯/光晕最大范围：x 28..212, y 0..148；清掉这片后按原层次补画车道线和箭头
-    clearBgRect(27, 0, 186, 149);
-    if (badgeOn || badgeWasShown) {
-      // 旧角标可能被灯色清屏切掉一半，先整块清干净，灯和角标随后按层次重画
-      clearBgRect(166, 44, 58, 50);
+  if (laneChg) {
+    // 车道数量/方向/高亮变化：只清车道条这块矩形并用渐变背景补齐，再重画车道条
+    clearBgRect(16, 94, 208, 66);
+    drawLaneBand();
+  }
+  if (lampChg || recChg) {
+    // 顶部三个推荐箭头：清掉顶部区域后按新灯色/推荐重新绘制
+    clearBgRect(12, 10, 216, 82);
+    drawTopArrows(newLamp, newRec, timedOut);
+    if (lampChg) {
+      // 角标在顶部区域里，灯色重绘会覆盖它；按当前状态补画
+      if (badgeOn) drawWxBadge(true);
     }
-    drawBigLamp(newLamp, timedOut);
-    drawLaneLines();
-    drawLaneArrows(newRec);
-  } else if (recChg) {
-    // 箭头高亮/暗色只改颜色、形状和位置完全不变，直接覆盖重画即可；
-    // 不擦背景，避免把箭头后方灯晕擦掉。
-    drawLaneArrows(newRec);
   }
   if (newSec != oldSec || lampChg) {
     drawCountdown(newSec, newLamp, timedOut);
   }
-  if (lampChg) {
-    if (badgeOn) drawWxBadge(true);
-  } else if (badgeChg) {
+  if (!lampChg && !recChg) {
+    if (badgeChg) drawWxBadge(badgeOn);
+  } else if (badgeChg && !lampChg) {
     drawWxBadge(badgeOn);
   }
-  Serial.printf("[DRAW] partial lamp=%d sec=%ld rec=%d timeout=%d\n",
-                (int)newLamp, (long)newSec, (int)newRec, timedOut ? 1 : 0);
+  Serial.printf("[DRAW] partial lamp=%d sec=%ld rec=%d lanes=%u laneChg=%d timeout=%d\n",
+                (int)newLamp, (long)newSec, (int)newRec, (unsigned)g_laneCount, laneChg ? 1 : 0, timedOut ? 1 : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,12 +2137,16 @@ void loop() {
     parseLightJson(g_rxCopy);
   }
 
-  // 无红绿灯信号判定：蓝牙未连接/已断开、从未收到数据、超过 2 秒无新帧，
-  // 或蓝牙虽已连接但 App 持续发送的是“无红绿灯数据”（lamp=0）——都进入温湿度页。
-  // 收到 lamp=1/2/3 的有效红绿灯帧后立即切回红绿灯界面。
+  // 无信号判定：只看蓝牙是否连接/是否超时停帧。
+  // lamp=0 表示没有红绿灯数据（例如巡航模式/无灯路口），仍停留在导航车道页，
+  // 顶部显示绿灯不读秒，车道条照常按 lanes 动态绘制。
   bool timedOut = (!g_connected) || (g_lastUpdateMs == 0) ||
-                  ((millis() - g_lastUpdateMs) > DATA_TIMEOUT_MS) ||
-                  (g_lamp == LAMP_OFF);
+                  ((millis() - g_lastUpdateMs) > DATA_TIMEOUT_MS);
+  if (timedOut && (g_laneCount != 0 || g_navTopDir != 0)) clearLaneState();
+  // 没有红绿灯信号（lamp=0）、不在导航（nav=0）、也没有有效车道数据：
+  // 说明转发器只是空转/高德还没开始导航，而不是“无灯路口”，应回到温湿度页。
+  bool noTrafficData = (g_lamp == 0) && (g_nav == 0) && (g_laneCount == 0);
+  bool showTempPage = timedOut || noTrafficData;
   int8_t showLamp = effectiveLamp(timedOut);
   int32_t sec = timedOut ? -1 : (int32_t)g_seconds;
   // 车道高亮与红绿灯超时解耦：timedOut 只影响灯色/读秒，车道用自己的有效期。
@@ -1618,7 +2197,7 @@ void loop() {
       g_clockFull = true;
       renderClockScreen();
       handleAudioFeedback(false);
-    } else if (timedOut) {
+    } else if (showTempPage) {
       // 无信号：恢复温湿度页
       g_tempPageActive = true;
       g_lastDhtRead = 0;
@@ -1666,7 +2245,7 @@ void loop() {
 
   // 2.8) 无红绿灯信号（蓝牙断开，或停发超过 2 秒）-> 温湿度页面
   //      红绿灯界面期间不读取 DHT20；只有进入本页面后才每 2 秒读一次。
-  if (timedOut) {
+  if (showTempPage) {
     static bool lastBleShown = false;
     if (!g_tempPageActive) {
       g_tempPageActive = true;
@@ -1711,10 +2290,9 @@ void loop() {
     if (g_badgeShown >= 0) {            // 只局部擦角标并补回其下方的灯/车道/箭头，不整屏重绘
       g_badgeShown = -1;
       drawWxBadge(false);
-      drawBigLamp(showLamp, timedOut);
-      drawLaneLines();
-      drawLaneArrows(rec);
-      g_drawLamp = showLamp; g_drawSec = sec; g_drawRec = rec; g_drawTimeout = (int8_t)timedOut; g_drawBadge = 0;
+      drawTopArrows(showLamp, rec, timedOut);
+      drawLaneBand();
+      g_drawLamp = showLamp; g_drawSec = sec; g_drawRec = rec; g_drawLaneSig = laneSignature(); g_drawTimeout = (int8_t)timedOut; g_drawBadge = 0;
       g_badgeShown = 0;
       Serial.println("[ALERT] wechat badge expired");
     }
@@ -1724,22 +2302,25 @@ void loop() {
 
   // 4) 红绿灯分级刷新：只有秒数变化 -> 只局部刷新倒计时（避免整屏重绘频闪）；
   //    灯色/车道/超时变化 -> 才整屏重绘。角标闪烁只刷角标小区域，绝不整屏重绘。
+  uint32_t laneSig = laneSignature();
+  bool laneChanged = (laneSig != g_drawLaneSig);
   bool layoutChanged = (showLamp != g_drawLamp || rec != g_drawRec ||
-                        (int8_t)timedOut != g_drawTimeout);
+                        (int8_t)timedOut != g_drawTimeout || laneChanged);
   bool badgeChanged = (badgeOn != (g_badgeShown > 0));
   bool secChanged = (sec != g_drawSec);
   if (layoutChanged) {
-    // 首次进入/恢复红绿灯页才整屏重绘；其余灯色/车道变化只刷新变化区域
+    // 只有首次进入/超时状态切换才整屏重绘；灯色、方向、车道、倒计时都局部刷新
     if (g_drawLamp < 0 || g_drawTimeout != (int8_t)timedOut) {
       renderScreen(showLamp, sec, rec, timedOut, badgeOn);
     } else {
       updateTrafficScreenPartial(g_drawLamp, g_drawSec, g_drawRec,
-                                 showLamp, sec, rec, timedOut,
+                                 showLamp, sec, rec, laneChanged, timedOut,
                                  badgeOn, g_badgeShown > 0);
     }
     g_drawLamp = showLamp;
     g_drawSec  = sec;
     g_drawRec  = rec;
+    g_drawLaneSig = laneSig;
     g_drawTimeout = (int8_t)timedOut;
     g_drawBadge = badgeOn ? 1 : 0;
     g_badgeShown = badgeOn ? 1 : 0;
